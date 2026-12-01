@@ -15,4 +15,5 @@ Based on [pritam992/dotfiles](https://github.com/pritam992/dotfiles) and [jreslo
 ## Herdr.app panels and `jt`
 
 - `bin/jt`: my Jira tickets and sub-tasks through `acli` (devenv). State in `~/tickets/`; `~/tickets/tickets.md` is the readable summary for agents. `setup` links it to `~/.local/bin/jt`.
+- `bin/dotfiles-sync`: pulls this repo when origin changes (and on the Mac re-runs `herdr-app/install`). `dotfiles-sync enable` runs it every 5 minutes in the background: launchd on the Mac, a systemd user timer on the devenv.
 - `herdr-app/`: Herdr.app (Mac) mods `notepad`, `jira`, `tabs-notepad` and layout `main-notepad`. Install or update with `git pull && herdr-app/install` (copies, because Herdr doesn't follow symlinks).

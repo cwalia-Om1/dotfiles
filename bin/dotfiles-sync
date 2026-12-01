@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# Pull this repo when origin has new commits on the checked-out branch.
+# On the Mac it then re-copies the Herdr.app mods (Herdr hot-reloads copies, not symlinks).
+# Never merges and never discards local work: --ff-only stops if local changes are in the way.
+#   dotfiles-sync            check once (what the timer runs)
+#   dotfiles-sync enable     run it every 5 minutes in the background (launchd on the Mac, systemd on Linux)
+#   dotfiles-sync disable    stop the background run
+set -euo pipefail
+REPO="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+LABEL="local.dotfiles-sync"
+SELF="$REPO/bin/dotfiles-sync"
+
+log() { echo "$(date '+%F %T') dotfiles-sync: $*"; }
+
+sync_once() {
+  cd "$REPO"
+  git fetch --quiet origin
+  local upstream
+  upstream="$(git rev-parse '@{u}' 2>/dev/null)" || { log "branch $(git branch --show-current) has no upstream; skipping"; return 0; }
+  [ "$(git rev-parse HEAD)" = "$upstream" ] && return 0
+  if ! git pull --ff-only --quiet; then
+    log "can't fast-forward $(git branch --show-current); commit or stash local changes in $REPO"
+    return 1
+  fi
+  log "pulled $(git rev-parse --short HEAD) on $(git branch --show-current)"
+  if [ "$(uname)" = Darwin ] && [ -x "$REPO/herdr-app/install" ]; then
+    "$REPO/herdr-app/install" >/dev/null && log "re-installed Herdr.app mods"
+  fi
+}
+
+enable_mac() {
+  local plist="$HOME/Library/LaunchAgents/$LABEL.plist"
+  mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
+  cat >"$plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>$LABEL</string>
+  <key>ProgramArguments</key><array><string>/bin/bash</string><string>-lc</string><string>"$SELF"</string></array>
+  <key>StartInterval</key><integer>300</integer>
+  <key>RunAtLoad</key><true/>
+  <key>StandardOutPath</key><string>$HOME/Library/Logs/dotfiles-sync.log</string>
+  <key>StandardErrorPath</key><string>$HOME/Library/Logs/dotfiles-sync.log</string>
+</dict></plist>
+EOF
+  launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+  launchctl bootstrap "gui/$(id -u)" "$plist"
+  echo "enabled: every 5 min; log at ~/Library/Logs/dotfiles-sync.log"
+}
+
+enable_linux() {
+  local dir="$HOME/.config/systemd/user"
+  mkdir -p "$dir"
+  printf '[Unit]\nDescription=Pull dotfiles when origin changes\n[Service]\nType=oneshot\nExecStart=%s\n' "$SELF" >"$dir/dotfiles-sync.service"
+  printf '[Unit]\nDescription=Run dotfiles-sync every 5 minutes\n[Timer]\nOnBootSec=1min\nOnUnitActiveSec=5min\n[Install]\nWantedBy=timers.target\n' >"$dir/dotfiles-sync.timer"
+  systemctl --user daemon-reload
+  systemctl --user enable --now dotfiles-sync.timer
+  echo "enabled: every 5 min; log with: journalctl --user -u dotfiles-sync"
+}
+
+case "${1:-}" in
+  "") sync_once ;;
+  enable) if [ "$(uname)" = Darwin ]; then enable_mac; else enable_linux; fi ;;
+  disable)
+    if [ "$(uname)" = Darwin ]; then
+      launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+      rm -f "$HOME/Library/LaunchAgents/$LABEL.plist"
+    else
+      systemctl --user disable --now dotfiles-sync.timer 2>/dev/null || true
+      rm -f "$HOME/.config/systemd/user/dotfiles-sync."{service,timer}
+      systemctl --user daemon-reload
+    fi
+    echo "disabled" ;;
+  *) echo "usage: dotfiles-sync [enable|disable]" >&2; exit 2 ;;
+esac
