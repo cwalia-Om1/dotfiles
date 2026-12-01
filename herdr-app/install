@@ -17,6 +17,8 @@ for l in "$SRC"/layouts/*.json; do
   cp "$l" "$DST/layouts/$name"
   echo "layout ${name%.json}"
 done
+# The tab bar's sync button runs this repo's bin/dotfiles-sync; record where the repo is.
+printf '%s\n' "$(dirname "$SRC")" > "$DST/.dotfiles-repo"
 if command -v herdr-app >/dev/null; then
   for m in "$SRC"/mods/*/; do herdr-app check "$DST/mods/$(basename "$m")" >/dev/null || echo "check failed: $(basename "$m")"; done
 fi

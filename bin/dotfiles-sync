@@ -3,6 +3,8 @@
 # On the Mac it then re-copies the Herdr.app mods (Herdr hot-reloads copies, not symlinks).
 # Never merges and never discards local work: --ff-only stops if local changes are in the way.
 #   dotfiles-sync            check once (what the timer runs)
+#   dotfiles-sync now        check once and always re-install the Herdr.app mods on the Mac (the tab bar's sync button);
+#                            prints one line saying what happened
 #   dotfiles-sync enable     run it every 5 minutes in the background (launchd on the Mac, systemd on Linux)
 #   dotfiles-sync disable    stop the background run
 set -euo pipefail
@@ -12,19 +14,31 @@ SELF="$REPO/bin/dotfiles-sync"
 
 log() { echo "$(date '+%F %T') dotfiles-sync: $*"; }
 
+# $1 = "force": re-install the Mac mods even when nothing new was pulled, and say what happened.
 sync_once() {
+  local force="${1:-}" branch before upstream
   cd "$REPO"
+  branch="$(git branch --show-current)"
+  before="$(git rev-parse --short HEAD)"
   git fetch --quiet origin
-  local upstream
-  upstream="$(git rev-parse '@{u}' 2>/dev/null)" || { log "branch $(git branch --show-current) has no upstream; skipping"; return 0; }
-  [ "$(git rev-parse HEAD)" = "$upstream" ] && return 0
-  if ! git pull --ff-only --quiet; then
-    log "can't fast-forward $(git branch --show-current); commit or stash local changes in $REPO"
-    return 1
+  upstream="$(git rev-parse '@{u}' 2>/dev/null)" || { log "branch $branch has no upstream; skipping"; [ -z "$force" ] && return 0; }
+  if [ -n "$upstream" ] && [ "$(git rev-parse HEAD)" != "$upstream" ]; then
+    if ! git pull --ff-only --quiet; then
+      log "can't fast-forward $branch; commit or stash local changes in $REPO"
+      return 1
+    fi
+    log "pulled $(git rev-parse --short HEAD) on $branch"
+  elif [ -z "$force" ]; then
+    return 0
   fi
-  log "pulled $(git rev-parse --short HEAD) on $(git branch --show-current)"
+  local mods=""
   if [ "$(uname)" = Darwin ] && [ -x "$REPO/herdr-app/install" ]; then
-    "$REPO/herdr-app/install" >/dev/null && log "re-installed Herdr.app mods"
+    "$REPO/herdr-app/install" >/dev/null && log "re-installed Herdr.app mods" && mods="; mods re-installed"
+  fi
+  if [ -n "$force" ]; then
+    local after; after="$(git rev-parse --short HEAD)"
+    if [ "$before" = "$after" ]; then echo "Up to date on $branch ($after)$mods"
+    else echo "Updated $branch $before → $after$mods"; fi
   fi
 }
 
@@ -60,6 +74,7 @@ enable_linux() {
 
 case "${1:-}" in
   "") sync_once ;;
+  now) sync_once force 2>&1 ;;
   enable) if [ "$(uname)" = Darwin ]; then enable_mac; else enable_linux; fi ;;
   disable)
     if [ "$(uname)" = Darwin ]; then
@@ -71,5 +86,5 @@ case "${1:-}" in
       systemctl --user daemon-reload
     fi
     echo "disabled" ;;
-  *) echo "usage: dotfiles-sync [enable|disable]" >&2; exit 2 ;;
+  *) echo "usage: dotfiles-sync [now|enable|disable]" >&2; exit 2 ;;
 esac

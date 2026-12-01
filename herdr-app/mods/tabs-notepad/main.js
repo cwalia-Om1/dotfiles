@@ -1,6 +1,10 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, ScrollHandle } from "gpui-base";
-import { spaces, panes, run, openOverlay, theme, window, shared, layout, settings } from "herdr";
+import { spaces, panes, run, openOverlay, theme, window, shared, layout, settings, exec, notify } from "herdr";
+
+// The sync button: pull the dotfiles repo on this Mac and re-install these mods
+// (bin/dotfiles-sync now). herdr-app/install records where the repo is.
+const SYNC = 'R=$(cat "${HERDR_APP_HOME:-$HOME/.config/herdr-app}/.dotfiles-repo" 2>/dev/null || echo "$HOME/dotfiles"); exec "$R/bin/dotfiles-sync" now';
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -34,6 +38,24 @@ export default class Tabs extends View {
     try { this.panels = JSON.parse(localStorage.getItem("panels") ?? "{}"); } catch { this.panels = {}; }
     if (!this.panels || typeof this.panels !== "object" || Array.isArray(this.panels)) this.panels = {};
     this.swipe = { acc: 0, steps: 0, at: 0, last: 0 };
+    this.syncing = false;
+  }
+
+  sync(cx) {
+    if (this.syncing) return;
+    this.syncing = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const r = await exec("bash", ["-lc", SYNC], { timeout: 120000 });
+        const line = (r.stdout || r.stderr || "").trim().split("\n").pop() || (r.code === 0 ? "Done" : `exit ${r.code}`);
+        notify({ title: "Dotfiles", body: line, level: r.code === 0 ? "info" : "error" });
+      } catch (e) {
+        notify({ title: "Dotfiles", body: String(e?.message ?? e), level: "error" });
+      }
+      this.syncing = false;
+      cx.notify();
+    });
   }
 
   // One tab per wheel notch. A touchpad or smooth-scrolling mouse sends many
@@ -153,6 +175,14 @@ export default class Tabs extends View {
       .when(enabled.includes("changes"), el => el.child(panelButton("changes", "Changes", "mods/changes/changes.svg")))
       .when(enabled.includes("notepad"), el => el.child(panelButton("notepad", "Notepad", "mods/notepad/notepad.svg")))
       .when(enabled.includes("jira"), el => el.child(panelButton("jira", "Jira", "mods/jira/icon.svg")))
+      // App-wide, not a panel: pulls the whole dotfiles repo and re-installs every mod and layout.
+      .child(div().flex_none().w(1).h(16).mx(4).bg(t.border))
+      .child(h_flex().id("dotfiles-sync").h(26).px(8).gap(5).flex_none().items_center().rounded(6)
+        .text_size(12).text_color(this.syncing ? t.foreground : t.muted)
+        .hover(s => s.bg(t.hover)).on_mouse_down("left", stop)
+        .on_click((_e, cx) => this.sync(cx))
+        .child(this.syncing ? svg("mods/workspace-chrome/spinner.svg").size(14).text_color(t.working).spin(900) : "⟳")
+        .child(this.syncing ? "Syncing…" : "Sync"))
       .when(w?.buttons, el => el.child(button("minimize", w.platform === "windows" ? svg("mods/tabs-notepad/win-min.svg").size(16) : "−", () => run("window.minimize")))
         .child(button("maximize", w.platform === "windows" ? svg(`mods/tabs-notepad/${w.maximized ? "win-restore" : "win-max"}.svg`).size(16) : "□", () => run("window.maximize")))
         .child(button("close-window", w.platform === "windows" ? svg("mods/tabs-notepad/win-close.svg").size(16) : svg("mods/pane/close.svg").size(13), () => run("window.close"))));
