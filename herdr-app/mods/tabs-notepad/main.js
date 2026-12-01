@@ -1,10 +1,17 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, ScrollHandle } from "gpui-base";
-import { spaces, panes, run, openOverlay, theme, window, shared, layout, settings, exec, notify } from "herdr";
+import { spaces, panes, run, openOverlay, theme, window, shared, layout, settings, exec, notify, checking } from "herdr";
 
 // The sync button: pull the dotfiles repo on this Mac and re-install these mods
 // (bin/dotfiles-sync now). herdr-app/install records where the repo is.
 const SYNC = 'R=$(cat "${HERDR_APP_HOME:-$HOME/.config/herdr-app}/.dotfiles-repo" 2>/dev/null || echo "$HOME/dotfiles"); exec "$R/bin/dotfiles-sync" now';
+
+// The AWS chip: one OM1 SSO login per machine (bin/aws-sso). The Mac logs in with its own
+// browser; the devenv starts a device-code login and the Mac opens its approval page.
+const AWS_MAC = 'R=$(cat "${HERDR_APP_HOME:-$HOME/.config/herdr-app}/.dotfiles-repo" 2>/dev/null || echo "$HOME/dotfiles"); exec "$R/bin/aws-sso" "$@"';
+const AWS_DEV = 'A=$(command -v aws-sso || echo "$HOME/dotfiles/bin/aws-sso"); exec "$A" "$@"';
+const AWS_MACHINES = [{ id: "mac", label: "Mac" }, { id: "devenv", label: "devenv", on: "devenv" }];
+const AWS_CHECK_MS = 300000, AWS_LOGIN_MS = 300000;
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -32,13 +39,83 @@ function label(tab, lead) {
 }
 
 export default class Tabs extends View {
-  init() {
+  init(_props, cx) {
     this.pressed = null;
     this.scroll = ScrollHandle.new();
     try { this.panels = JSON.parse(localStorage.getItem("panels") ?? "{}"); } catch { this.panels = {}; }
     if (!this.panels || typeof this.panels !== "object" || Array.isArray(this.panels)) this.panels = {};
     this.swipe = { acc: 0, steps: 0, at: 0, last: 0 };
     this.syncing = false;
+    this.aws = Object.fromEntries(AWS_MACHINES.map(m => [m.id, { state: "unknown" }]));
+    if (!checking()) {
+      AWS_MACHINES.forEach(m => this.awsCheck(cx, m));
+      // Every 5 s: follow a login waiting for approval; every 5 min: re-check the rest.
+      let last = Date.now();
+      cx.timer.every(5000, (cx) => {
+        const due = Date.now() - last >= AWS_CHECK_MS && window()?.visible !== false;
+        if (due) last = Date.now();
+        AWS_MACHINES.forEach(m => { if (this.aws[m.id].state === "login" ? m.on : due) this.awsCheck(cx, m); });
+      });
+    }
+  }
+
+  awsRun(m, args, timeout) {
+    return exec("bash", ["-lc", m.on ? AWS_DEV : AWS_MAC, "aws-sso", ...args], m.on ? { on: m.on, timeout } : { timeout });
+  }
+
+  awsCheck(cx, m) {
+    const a = this.aws[m.id];
+    if (a.checking) return;
+    a.checking = true;
+    cx.spawn(async (cx) => {
+      let s;
+      try {
+        const r = await this.awsRun(m, ["status"], 40000);
+        s = JSON.parse(r.stdout);
+      } catch (e) {
+        s = { ok: false, reason: "offline", detail: String(e?.message ?? e) };
+      }
+      a.checking = false;
+      if (a.state === "login") {
+        if (s.ok) {
+          notify({ title: "AWS", body: `${m.label}: logged in`, level: "info" });
+        } else if (Date.now() - a.since < AWS_LOGIN_MS) {
+          return;
+        } else {
+          notify({ title: "AWS", body: `${m.label}: login not approved in 5 minutes`, level: "error" });
+        }
+      }
+      this.aws[m.id] = { state: s.ok ? "ok" : s.reason, detail: s.ok ? s.arn : s.detail };
+      cx.notify();
+    });
+  }
+
+  // Not logged in: log in. Logged in: just re-check.
+  awsLogin(cx, m) {
+    const a = this.aws[m.id];
+    if (a.state === "login") return;
+    if (a.state === "ok") return this.awsCheck(cx, m);
+    this.aws[m.id] = { state: "login", since: Date.now() };
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        if (m.on) {
+          const r = await this.awsRun(m, ["login", "--device"], 40000);
+          const url = r.stdout.trim().split("\n").pop();
+          if (r.code !== 0 || !url.startsWith("https://")) throw new Error((r.stderr || r.stdout).trim() || `exit ${r.code}`);
+          await exec("open", [url]);
+          // The 5 s timer follows it from here.
+        } else {
+          const r = await this.awsRun(m, ["login"], AWS_LOGIN_MS);
+          if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim() || `exit ${r.code}`);
+          this.awsCheck(cx, m);
+        }
+      } catch (e) {
+        notify({ title: "AWS", body: `${m.label}: ${String(e?.message ?? e)}`, level: "error" });
+        this.aws[m.id] = { state: "error", detail: String(e?.message ?? e) };
+        cx.notify();
+      }
+    });
   }
 
   sync(cx) {
@@ -183,6 +260,20 @@ export default class Tabs extends View {
         .on_click((_e, cx) => this.sync(cx))
         .child(this.syncing ? svg("mods/workspace-chrome/spinner.svg").size(14).text_color(t.working).spin(900) : "⟳")
         .child(this.syncing ? "Syncing…" : "Sync"))
+      // AWS: a dot per machine; clicking one logs that machine in, clicking "AWS" logs in every machine that needs it.
+      .child(h_flex().h(26).pl(4).gap(2).flex_none().items_center().text_size(12)
+        .child(div().id("aws-all").px(4).rounded(6).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))
+          .on_mouse_down("left", stop).on_click((_e, cx) => AWS_MACHINES.forEach(m => { if (this.aws[m.id].state !== "ok") this.awsLogin(cx, m); }))
+          .child("AWS"))
+        .children(AWS_MACHINES.map(m => {
+          const a = this.aws[m.id];
+          const color = { ok: t.done ?? t.ansi2, expired: t.blocked ?? t.ansi1, error: t.blocked ?? t.ansi1 }[a.state] ?? t.dim;
+          return h_flex().id(`aws-${m.id}`).h(26).px(6).gap(5).items_center().rounded(6)
+            .text_color(a.state === "ok" ? t.muted : t.foreground).hover(s => s.bg(t.hover))
+            .on_mouse_down("left", stop).on_click((_e, cx) => this.awsLogin(cx, m))
+            .child(a.state === "login" ? svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.working).spin(900) : div().size(7).rounded(4).bg(color))
+            .child(a.state === "login" ? `${m.label}: approve in browser` : a.state === "offline" ? `${m.label} offline` : m.label);
+        })))
       .when(w?.buttons, el => el.child(button("minimize", w.platform === "windows" ? svg("mods/tabs-notepad/win-min.svg").size(16) : "−", () => run("window.minimize")))
         .child(button("maximize", w.platform === "windows" ? svg(`mods/tabs-notepad/${w.maximized ? "win-restore" : "win-max"}.svg`).size(16) : "□", () => run("window.maximize")))
         .child(button("close-window", w.platform === "windows" ? svg("mods/tabs-notepad/win-close.svg").size(16) : svg("mods/pane/close.svg").size(13), () => run("window.close"))));
