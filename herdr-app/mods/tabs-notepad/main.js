@@ -90,11 +90,10 @@ export default class Tabs extends View {
     });
   }
 
-  // Not logged in: log in. Logged in: just re-check.
+  // Always a fresh login, even when the current one still works.
   awsLogin(cx, m) {
     const a = this.aws[m.id];
     if (a.state === "login") return;
-    if (a.state === "ok") return this.awsCheck(cx, m);
     this.aws[m.id] = { state: "login", since: Date.now() };
     cx.notify();
     cx.spawn(async (cx) => {
@@ -260,14 +259,14 @@ export default class Tabs extends View {
         .on_click((_e, cx) => this.sync(cx))
         .child(this.syncing ? svg("mods/workspace-chrome/spinner.svg").size(14).text_color(t.working).spin(900) : "⟳")
         .child(this.syncing ? "Syncing…" : "Sync"))
-      // AWS: a dot per machine; clicking one logs that machine in, clicking "AWS" logs in every machine that needs it.
+      // AWS: a dot per machine; clicking one logs that machine in again, clicking "AWS" logs in every machine that isn't logged in.
       .child(h_flex().h(26).pl(4).gap(2).flex_none().items_center().text_size(12)
         .child(div().id("aws-all").px(4).rounded(6).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))
           .on_mouse_down("left", stop).on_click((_e, cx) => AWS_MACHINES.forEach(m => { if (this.aws[m.id].state !== "ok") this.awsLogin(cx, m); }))
           .child("AWS"))
         .children(AWS_MACHINES.map(m => {
           const a = this.aws[m.id];
-          const color = { ok: t.done ?? t.ansi2, expired: t.blocked ?? t.ansi1, error: t.blocked ?? t.ansi1 }[a.state] ?? t.dim;
+          const color = { ok: t.ansi2 ?? t.done, expired: t.ansi1 ?? t.blocked, error: t.ansi1 ?? t.blocked }[a.state] ?? t.dim;
           return h_flex().id(`aws-${m.id}`).h(26).px(6).gap(5).items_center().rounded(6)
             .text_color(a.state === "ok" ? t.muted : t.foreground).hover(s => s.bg(t.hover))
             .on_mouse_down("left", stop).on_click((_e, cx) => this.awsLogin(cx, m))
