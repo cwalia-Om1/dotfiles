@@ -2,9 +2,7 @@
 # One OM1 AWS SSO login per machine: `default` and the factory-operators profiles all
 # use `sso_session = om1`, so one `aws sso login --profile default` covers them.
 # The Herdr.app tab bar's AWS chip runs this on the Mac and, with `on: devenv`, on the devenv.
-#   aws-sso status          {"ok":true,"arn":...} | {"ok":false,"reason":"expired"|"offline"|...}; "pending":true while a login waits.
-#                           Also saved, with "at" (epoch), to ~/.local/state/aws-sso/<mac|devenv>.json for the Claude Code status line
-#   aws-sso record NAME JSON  save another machine's status there (the Herdr chip records the Mac's on the devenv)
+#   aws-sso status          {"ok":true,"arn":...} | {"ok":false,"reason":"expired"|"offline"|...}; "pending":true while a login waits
 #   aws-sso login           Mac: opens the browser and waits for approval
 #   aws-sso login --device  no browser here: starts the device-code login in the background
 #                           and prints the approval URL (code filled in) for another machine to open
@@ -17,13 +15,6 @@ mkdir -p "$STATE"
 
 pending() { [ -f "$PID" ] && kill -0 "$(cat "$PID")" 2>/dev/null; }
 json() { python3 -c 'import json,sys; print(json.dumps({k: {"true": True, "false": False}.get(v, v) for k, v in (a.split("=", 1) for a in sys.argv[1:])}))' "$@"; }
-machine() { [ "$(uname)" = Darwin ] && echo mac || echo devenv; }
-# record NAME JSON: add "at" and write atomically.
-record() {
-  case "$1" in mac|devenv) ;; *) echo "record: name must be mac or devenv" >&2; return 2 ;; esac
-  printf '%s' "$2" | python3 -c 'import json,sys,time; d=json.load(sys.stdin); d["at"]=int(time.time()); print(json.dumps(d))' >"$STATE/$1.json.tmp" \
-    && mv "$STATE/$1.json.tmp" "$STATE/$1.json"
-}
 # macOS has no `timeout` unless coreutils is installed.
 with_timeout() { if command -v timeout >/dev/null; then timeout "$@"; elif command -v gtimeout >/dev/null; then gtimeout "$@"; else shift; "$@"; fi; }
 
@@ -60,10 +51,9 @@ login_device() {
 }
 
 case "${1:-status}" in
-  status) out="$(status)"; echo "$out"; record "$(machine)" "$out" ;;
-  record) record "${2:-}" "${3:-}" ;;
+  status) status ;;
   login)
     if [ "${2:-}" = --device ]; then login_device
     else aws sso login --profile "$PROFILE" 2>&1 | tail -1; fi ;;
-  *) echo "usage: aws-sso [status|login [--device]|record NAME JSON]" >&2; exit 2 ;;
+  *) echo "usage: aws-sso [status|login [--device]]" >&2; exit 2 ;;
 esac

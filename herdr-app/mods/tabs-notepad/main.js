@@ -76,8 +76,6 @@ export default class Tabs extends View {
         s = { ok: false, reason: "offline", detail: String(e?.message ?? e) };
       }
       a.checking = false;
-      // Leave the Mac's result on the devenv too, for its Claude Code status line.
-      if (!m.on && s.reason !== "offline") this.awsRun(AWS_MACHINES.find(x => x.on), ["record", "mac", JSON.stringify(s)], 20000).catch(() => {});
       if (a.state === "login") {
         if (s.ok) {
           notify({ title: "AWS", body: `${m.label}: logged in`, level: "info" });
