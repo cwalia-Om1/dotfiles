@@ -11,3 +11,8 @@ cwalia's devenv dotfiles. Cloned to `~/dotfiles` and run via `./setup` during de
 - Best-effort installs of missing tools (uv, AWS CLI, SSM plugin, ECR helper); a no-op on a provisioned devenv.
 
 Based on [pritam992/dotfiles](https://github.com/pritam992/dotfiles) and [jreslock/dotfiles](https://github.com/jreslock/dotfiles).
+
+## Herdr.app panels and `jt`
+
+- `bin/jt`: my Jira tickets and sub-tasks through `acli` (devenv). State in `~/tickets/`; `~/tickets/tickets.md` is the readable summary for agents. `setup` links it to `~/.local/bin/jt`.
+- `herdr-app/`: Herdr.app (Mac) mods `notepad`, `jira`, `tabs-notepad` and layout `main-notepad`. Install or update with `git pull && herdr-app/install` (copies, because Herdr doesn't follow symlinks).
