@@ -25,7 +25,8 @@ SITE = os.environ.get("JT_SITE", "om1inc.atlassian.net")
 ACLI = os.environ.get("JT_ACLI", "acli")
 MINE = "assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC"
 FIELDS = "key,summary,status,issuetype,parent"
-DEFAULT_STATUSES = ["Triage", "IN DEVELOPMENT", "Under Review", "Done"]
+# Task/sub-task workflow statuses; Jira refuses a move its workflow does not allow, and jt shows that error.
+DEFAULT_STATUSES = ["In Progress", "Under Review", "Blocked", "Done"]
 
 
 def die(msg, code=1):
@@ -60,7 +61,7 @@ def acli(args):
     try:
         r = subprocess.run([ACLI, "jira", *args], capture_output=True, text=True, timeout=60)
     except FileNotFoundError:
-        die(f"{ACLI} not found; install acli and run `acli jira auth login --web`")
+        die(f"{ACLI} not found; install acli, then log in with an API token: acli jira auth login --site om1inc.atlassian.net --email <you>@om1.com --token < ~/.config/om1/jira-token")
     except subprocess.TimeoutExpired:
         die("acli timed out")
     if r.returncode != 0:
@@ -96,7 +97,7 @@ def fetch():
     issues = {i["key"]: i for i in search(MINE)}
     parents = [k for k, i in issues.items() if not i["subtask"]]
     if parents:
-        for i in search(f"parent in ({','.join(parents)}) ORDER BY key"):
+        for i in search(f"parent in ({','.join(parents)}) AND issuetype in subTaskIssueTypes() ORDER BY key"):
             issues.setdefault(i["key"], i)
     cache = {"updated": int(time.time()), "issues": list(issues.values())}
     save("cache.json", cache)

@@ -134,7 +134,7 @@ export default class Jira extends View {
     let body;
     if (!d) {
       body = div().p(12).text_size(12).text_color(t.dim).child(this.error
-        ? `Can't load tickets: ${this.error}. On the devenv: install acli, run \`acli jira auth login --web\`, then \`jt list\`.`
+        ? `Can't load tickets: ${this.error}. On the devenv: log in to acli with an API token (\`acli jira auth login --site om1inc.atlassian.net --email <you>@om1.com --token < ~/.config/om1/jira-token\`), then run \`jt list\`.`
         : "Loading tickets from the devenv…");
     } else {
       body = v_flex().id("jira-list").flex_1().min_h(0).overflow_y_scrollbar().px(4).pb(6).gap(1)
