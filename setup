@@ -135,6 +135,8 @@ log "Linked ~/.local/bin/docker-usage"
 # open-url: $BROWSER on the devenv -- copies links to the Mac clipboard (OSC 52).
 ln -sfn "$REPO_DIR/bin/open-url" "$HOME/.local/bin/open-url"
 log "Linked ~/.local/bin/open-url"
+ln -sfn "$REPO_DIR/bin/jt" "$HOME/.local/bin/jt"
+log "Linked ~/.local/bin/jt"
 
 # Persist ~/.config/herdr (session snapshot, plugins) on EBS so it survives a
 # rebuild. Link the whole dir: herdr saves via temp-file+rename, which would

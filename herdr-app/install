@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Copies this repo's Herdr.app mods and layouts into ~/.config/herdr-app (Mac).
+# Herdr hot-reloads copied files; it does not follow symlinks. Re-run after `git pull`.
+set -euo pipefail
+SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DST="${HERDR_APP_HOME:-$HOME/.config/herdr-app}"
+mkdir -p "$DST/mods" "$DST/layouts"
+for m in "$SRC"/mods/*/; do
+  name="$(basename "$m")"
+  [ -L "$DST/mods/$name" ] && rm "$DST/mods/$name"
+  rsync -a --exclude '*.d.ts' --exclude jsconfig.json "$m" "$DST/mods/$name/"
+  echo "mod    $name"
+done
+for l in "$SRC"/layouts/*.json; do
+  name="$(basename "$l")"
+  [ -L "$DST/layouts/$name" ] && rm "$DST/layouts/$name"
+  cp "$l" "$DST/layouts/$name"
+  echo "layout ${name%.json}"
+done
+# The tab bar's sync button runs this repo's bin/dotfiles-sync; record where the repo is.
+printf '%s\n' "$(dirname "$SRC")" > "$DST/.dotfiles-repo"
+if command -v herdr-app >/dev/null; then
+  for m in "$SRC"/mods/*/; do herdr-app check "$DST/mods/$(basename "$m")" >/dev/null || echo "check failed: $(basename "$m")"; done
+fi

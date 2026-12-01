@@ -1,0 +1,342 @@
+#!/usr/bin/env python3
+"""jt: my Jira tickets and their sub-tasks, through acli.
+
+  jt list [--json] [--cached]   refresh from Jira (or use the cache), print the tree
+  jt move KEY STATUS            transition KEY to a working STATUS (not Done/Closed)
+  jt points KEY 3|5|8           set Story Points, estimate and actual to one value
+  jt close KEY --to Done|Closed [--points 3|5|8] [--comment TEXT]
+                                close KEY the DPS way: points and assignee first
+  jt now [KEY | --clear]        show or set the ticket I'm working on
+  jt note KEY [TEXT...]         set KEY's local note (no text clears it)
+  jt up KEY | jt down KEY       reorder KEY among its siblings (local only)
+  jt statuses                   statuses offered by `move`
+
+State lives in ~/tickets (JT_HOME): state.json (now, notes, order),
+cache.json (last fetch) and tickets.md (readable summary for agents).
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+HOME = Path(os.environ.get("JT_HOME", Path.home() / "tickets"))
+SITE = os.environ.get("JT_SITE", "om1inc.atlassian.net")
+ACLI = os.environ.get("JT_ACLI", "acli")
+MINE = "assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC"
+# acli search refuses `parent` and `subtasks`, so fetch() links children with one `parent = KEY` search per ticket.
+FIELDS = "key,summary,status,issuetype"
+# DPS board rules (Scrum, board 706). Working moves only; Done/Closed go through `jt close`.
+# Jira refuses a move its workflow does not allow, and jt shows that error.
+MOVE_STATUSES = ["Ready for Refinement", "Ready to Start", "In Progress", "Under Review", "Blocked", "On Hold"]
+CLOSE_STATUSES = {"done": "Done", "closed": "Closed"}
+POINTS_ALLOWED = (3, 5, 8)
+# Story Points, Story point estimate, Actual Story Points: DPS keeps all three equal.
+POINT_FIELDS = ("customfield_10025", "customfield_10043", "customfield_10063")
+SPRINT_FIELD = "customfield_10010"
+
+
+def die(msg, code=1):
+    print(f"jt: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def load(name, default):
+    try:
+        return json.loads((HOME / name).read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return default
+
+
+def save(name, data):
+    HOME.mkdir(parents=True, exist_ok=True)
+    tmp = HOME / f".{name}.tmp"
+    tmp.write_text(data if isinstance(data, str) else json.dumps(data, indent=2))
+    tmp.replace(HOME / name)
+
+
+def state():
+    s = load("state.json", {})
+    s.setdefault("now", None)
+    s.setdefault("notes", {})
+    s.setdefault("rank", {})
+    return s
+
+
+def acli(args):
+    try:
+        r = subprocess.run([ACLI, "jira", *args], capture_output=True, text=True, timeout=60)
+    except FileNotFoundError:
+        die(f"{ACLI} not found; install acli, then log in with an API token: acli jira auth login --site om1inc.atlassian.net --email <you>@om1.com --token < ~/.config/om1/jira-token")
+    except subprocess.TimeoutExpired:
+        die("acli timed out")
+    if r.returncode != 0:
+        die((r.stderr or r.stdout).strip() or f"acli exited {r.returncode}")
+    return r.stdout
+
+
+def search(jql):
+    out = acli(["workitem", "search", "--jql", jql, "--fields", FIELDS, "--json", "--paginate"])
+    data = json.loads(out or "[]")
+    if isinstance(data, dict):
+        data = data.get("issues") or data.get("values") or []
+    return [flatten(i) for i in data]
+
+
+def flatten(i):
+    f = i.get("fields", i)
+    status = f.get("status") or {}
+    itype = f.get("issuetype") or {}
+    parent = f.get("parent") or {}
+    return {
+        "key": i.get("key"),
+        "summary": f.get("summary", ""),
+        "status": status.get("name", "") if isinstance(status, dict) else str(status),
+        "category": ((status.get("statusCategory") or {}).get("key", "")) if isinstance(status, dict) else "",
+        "type": itype.get("name", "") if isinstance(itype, dict) else str(itype),
+        "subtask": bool(itype.get("subtask")) if isinstance(itype, dict) else False,
+        "parent": parent.get("key") if isinstance(parent, dict) else parent or None,
+    }
+
+
+def details(key):
+    """Points, active sprint and assignee for one ticket; None when acli can't read it."""
+    try:
+        r = subprocess.run([ACLI, "jira", "workitem", "view", key, "--json",
+                            "--fields", ",".join((*POINT_FIELDS, SPRINT_FIELD, "assignee"))],
+                           capture_output=True, text=True, timeout=60)
+        f = json.loads(r.stdout).get("fields") or {}
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+        return None
+    points = next((f[k] for k in POINT_FIELDS if f.get(k) is not None), None)
+    sprints = [x.get("name") for x in (f.get(SPRINT_FIELD) or []) if x.get("state") == "active"]
+    assignee = f.get("assignee") or {}
+    return {
+        "points": int(points) if isinstance(points, (int, float)) and float(points).is_integer() else points,
+        "sprint": sprints[0] if sprints else None,
+        "assignee": assignee.get("displayName"),
+    }
+
+
+def fetch():
+    issues = {i["key"]: i for i in search(MINE)}
+    parents = [k for k, i in issues.items() if not i["subtask"]]
+
+    # Under each of my tickets: all its sub-tasks, plus my own open tickets (e.g. my tasks under my epic).
+    def children(key):
+        jql = (f"parent = {key} AND (issuetype in subTaskIssueTypes()"
+               " OR (assignee = currentUser() AND statusCategory != Done)) ORDER BY key")
+        return key, search(jql)
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        for parent, kids in pool.map(children, parents):
+            for kid in kids:
+                issues.setdefault(kid["key"], kid)["parent"] = parent
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for key, d in zip(list(issues), pool.map(details, list(issues))):
+            issues[key].update(d or {"points": None, "sprint": None, "assignee": None, "detailError": True})
+
+    cache = {"updated": int(time.time()), "issues": list(issues.values())}
+    save("cache.json", cache)
+    return cache
+
+
+def set_points(key, n):
+    if n not in POINTS_ALLOWED:
+        die(f"DPS story points are 3, 5 or 8, not {n}")
+    spec = {"issues": [key], "additionalAttributes": {f: n for f in POINT_FIELDS}}
+    HOME.mkdir(parents=True, exist_ok=True)
+    tmp = HOME / ".points.json"
+    tmp.write_text(json.dumps(spec))
+    try:
+        acli(["workitem", "edit", "--from-json", str(tmp), "--yes"])
+    finally:
+        tmp.unlink(missing_ok=True)
+    got = details(key)
+    if not got or got["points"] != n:
+        die(f"Jira did not keep {n} points on {key}; set them in Jira and tell jt's maintainer")
+
+
+def keynum(k):
+    m = re.search(r"(\d+)$", k or "")
+    return int(m.group(1)) if m else 0
+
+
+def tree(cache, s):
+    issues = {i["key"]: dict(i, children=[]) for i in cache.get("issues", [])}
+    roots = []
+    for i in issues.values():
+        i["url"] = f"https://{SITE}/browse/{i['key']}"
+        i["note"] = s["notes"].get(i["key"], "")
+        (issues[i["parent"]]["children"] if i["parent"] in issues else roots).append(i)
+
+    def order(nodes):
+        nodes.sort(key=lambda n: (s["rank"].get(n["key"], 1e9), n["category"] == "done", keynum(n["key"])))
+        for n in nodes:
+            order(n["children"])
+        return nodes
+
+    return order(roots)
+
+
+def siblings(key, cache):
+    by = {i["key"]: i for i in cache.get("issues", [])}
+    if key not in by:
+        die(f"{key} is not in the cache; run `jt list` first")
+    parent = by[key]["parent"] if by[key]["parent"] in by else None
+    return [k for k, i in by.items() if (i["parent"] if i["parent"] in by else None) == parent]
+
+
+def render_md(roots, s, updated):
+    when = time.strftime("%Y-%m-%d %H:%M", time.localtime(updated)) if updated else "never"
+    lines = ["# My Jira tickets", "", f"Generated by `jt` from Jira at {when}. Edit with `jt`, not by hand.", ""]
+    flat = {}
+
+    def walk(nodes):
+        for n in nodes:
+            flat[n["key"]] = n
+            walk(n["children"])
+
+    walk(roots)
+    now = flat.get(s["now"])
+    lines.append(f"**Now:** {now['key']} [{now['status']}] {now['summary']}" if now else "**Now:** (none)")
+    if now and now["note"]:
+        lines.append(f"  - note: {now['note']}")
+    lines.append("")
+
+    def emit(nodes, depth):
+        for n in nodes:
+            mark = " ← now" if n["key"] == s["now"] else ""
+            lines.append(f"{'  ' * depth}- {n['key']} [{n['status']}] {n['type']}: {n['summary']}{mark}")
+            if n["note"]:
+                lines.append(f"{'  ' * (depth + 1)}- note: {n['note']}")
+            emit(n["children"], depth + 1)
+
+    emit(roots, 0)
+    return "\n".join(lines) + "\n"
+
+
+def write_md(s, cache=None):
+    cache = cache or load("cache.json", {"updated": None, "issues": []})
+    save("tickets.md", render_md(tree(cache, s), s, cache.get("updated")))
+
+
+def output(cache, s, as_json, error=None):
+    roots = tree(cache, s)
+    save("tickets.md", render_md(roots, s, cache.get("updated")))
+    if as_json:
+        print(json.dumps({"updated": cache.get("updated"), "now": s["now"], "statuses": MOVE_STATUSES,
+                          "pointsAllowed": list(POINTS_ALLOWED), "error": error, "roots": roots}))
+    else:
+        sys.stdout.write((HOME / "tickets.md").read_text())
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return
+    cmd, args = argv[0], argv[1:]
+    s = state()
+
+    if cmd == "list":
+        as_json = "--json" in args
+        cache = load("cache.json", {"updated": None, "issues": []})
+        error = None
+        if "--cached" not in args:
+            try:
+                cache = fetch()
+            except SystemExit:
+                if not as_json:
+                    raise
+                error = "refresh failed; showing cached tickets (see `jt list` on the devenv)"
+        output(cache, s, as_json, error)
+
+    elif cmd == "move":
+        if len(args) != 2:
+            die("usage: jt move KEY STATUS")
+        if args[1].lower() in CLOSE_STATUSES:
+            die(f"use `jt close {args[0]} --to {args[1]}`: closing checks points and assignee first")
+        acli(["workitem", "transition", "--key", args[0], "--status", args[1], "--yes"])
+        write_md(s, fetch())
+        print(f"{args[0]} → {args[1]}")
+
+    elif cmd == "points":
+        if len(args) != 2 or not args[1].isdigit():
+            die("usage: jt points KEY 3|5|8")
+        key = args[0].upper()
+        set_points(key, int(args[1]))
+        write_md(s, fetch())
+        print(f"{key}: {args[1]} points")
+
+    elif cmd == "close":
+        import argparse
+        ap = argparse.ArgumentParser(prog="jt close")
+        ap.add_argument("key")
+        ap.add_argument("--to", required=True, type=str.lower, choices=list(CLOSE_STATUSES))
+        ap.add_argument("--points", type=int)
+        ap.add_argument("--comment", default="")
+        a = ap.parse_args(args)
+        key = a.key.upper()
+        if a.points is not None:
+            set_points(key, a.points)
+        d = details(key) or die(f"can't read {key} from Jira")
+        itype = next((i["type"] for i in load("cache.json", {"issues": []})["issues"] if i["key"] == key), "")
+        if a.to == "done" and itype != "Epic" and d["points"] not in POINTS_ALLOWED:
+            die(f"{key} needs 3, 5 or 8 story points before Done (has {d['points'] or 'none'})")
+        if not d["assignee"]:
+            die(f"{key} has no assignee; assign it before closing")
+        acli(["workitem", "transition", "--key", key, "--status", CLOSE_STATUSES[a.to], "--yes"])
+        if a.comment.strip():
+            acli(["workitem", "comment", "create", "--key", key, "--body", a.comment.strip()])
+        write_md(s, fetch())
+        print(f"{key} → {CLOSE_STATUSES[a.to]}")
+
+    elif cmd == "now":
+        if not args:
+            print(s["now"] or "")
+            return
+        s["now"] = None if args[0] == "--clear" else args[0].upper()
+        save("state.json", s)
+        write_md(s)
+
+    elif cmd == "note":
+        if not args:
+            die("usage: jt note KEY [TEXT...]")
+        text = " ".join(args[1:]).strip()
+        if text:
+            s["notes"][args[0].upper()] = text
+        else:
+            s["notes"].pop(args[0].upper(), None)
+        save("state.json", s)
+        write_md(s)
+
+    elif cmd in ("up", "down"):
+        if len(args) != 1:
+            die(f"usage: jt {cmd} KEY")
+        key = args[0].upper()
+        cache = load("cache.json", {"issues": []})
+        sib = [n["key"] for n in sorted(
+            (i for i in cache["issues"] if i["key"] in siblings(key, cache)),
+            key=lambda n: (s["rank"].get(n["key"], 1e9), n["category"] == "done", keynum(n["key"])))]
+        i = sib.index(key)
+        j = i - 1 if cmd == "up" else i + 1
+        if 0 <= j < len(sib):
+            sib[i], sib[j] = sib[j], sib[i]
+        for r, k in enumerate(sib):
+            s["rank"][k] = r
+        save("state.json", s)
+        write_md(s, cache)
+
+    elif cmd == "statuses":
+        print("\n".join(MOVE_STATUSES))
+
+    else:
+        die(f"unknown command {cmd!r}; see `jt --help`")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+# Pull this repo when origin has new commits on the checked-out branch.
+# On the Mac it then re-copies the Herdr.app mods (Herdr hot-reloads copies, not symlinks).
+# Never merges and never discards local work: --ff-only stops if local changes are in the way.
+#   dotfiles-sync            check once (what the timer runs)
+#   dotfiles-sync now        check once and always re-install the Herdr.app mods on the Mac (the tab bar's sync button);
+#                            prints one line saying what happened
+#   dotfiles-sync enable     run it every 5 minutes in the background (launchd on the Mac, systemd on Linux)
+#   dotfiles-sync disable    stop the background run
+set -euo pipefail
+REPO="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+LABEL="local.dotfiles-sync"
+SELF="$REPO/bin/dotfiles-sync"
+
+log() { echo "$(date '+%F %T') dotfiles-sync: $*"; }
+
+# $1 = "force": re-install the Mac mods even when nothing new was pulled, and say what happened.
+sync_once() {
+  local force="${1:-}" branch before upstream
+  cd "$REPO"
+  branch="$(git branch --show-current)"
+  before="$(git rev-parse --short HEAD)"
+  git fetch --quiet origin
+  upstream="$(git rev-parse '@{u}' 2>/dev/null)" || { log "branch $branch has no upstream; skipping"; [ -z "$force" ] && return 0; }
+  if [ -n "$upstream" ] && [ "$(git rev-parse HEAD)" != "$upstream" ]; then
+    if ! git pull --ff-only --quiet; then
+      log "can't fast-forward $branch; commit or stash local changes in $REPO"
+      return 1
+    fi
+    log "pulled $(git rev-parse --short HEAD) on $branch"
+  elif [ -z "$force" ]; then
+    return 0
+  fi
+  local mods=""
+  if [ "$(uname)" = Darwin ] && [ -x "$REPO/herdr-app/install" ]; then
+    "$REPO/herdr-app/install" >/dev/null && log "re-installed Herdr.app mods" && mods="; mods re-installed"
+  fi
+  if [ -n "$force" ]; then
+    local after; after="$(git rev-parse --short HEAD)"
+    if [ "$before" = "$after" ]; then echo "Up to date on $branch ($after)$mods"
+    else echo "Updated $branch $before → $after$mods"; fi
+  fi
+}
+
+enable_mac() {
+  local plist="$HOME/Library/LaunchAgents/$LABEL.plist"
+  mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
+  cat >"$plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>$LABEL</string>
+  <key>ProgramArguments</key><array><string>/bin/bash</string><string>-lc</string><string>"$SELF"</string></array>
+  <key>StartInterval</key><integer>300</integer>
+  <key>RunAtLoad</key><true/>
+  <key>StandardOutPath</key><string>$HOME/Library/Logs/dotfiles-sync.log</string>
+  <key>StandardErrorPath</key><string>$HOME/Library/Logs/dotfiles-sync.log</string>
+</dict></plist>
+EOF
+  launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+  launchctl bootstrap "gui/$(id -u)" "$plist"
+  echo "enabled: every 5 min; log at ~/Library/Logs/dotfiles-sync.log"
+}
+
+enable_linux() {
+  local dir="$HOME/.config/systemd/user"
+  mkdir -p "$dir"
+  printf '[Unit]\nDescription=Pull dotfiles when origin changes\n[Service]\nType=oneshot\nExecStart=%s\n' "$SELF" >"$dir/dotfiles-sync.service"
+  printf '[Unit]\nDescription=Run dotfiles-sync every 5 minutes\n[Timer]\nOnBootSec=1min\nOnUnitActiveSec=5min\n[Install]\nWantedBy=timers.target\n' >"$dir/dotfiles-sync.timer"
+  systemctl --user daemon-reload
+  systemctl --user enable --now dotfiles-sync.timer
+  echo "enabled: every 5 min; log with: journalctl --user -u dotfiles-sync"
+}
+
+case "${1:-}" in
+  "") sync_once ;;
+  now) sync_once force 2>&1 ;;
+  enable) if [ "$(uname)" = Darwin ]; then enable_mac; else enable_linux; fi ;;
+  disable)
+    if [ "$(uname)" = Darwin ]; then
+      launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+      rm -f "$HOME/Library/LaunchAgents/$LABEL.plist"
+    else
+      systemctl --user disable --now dotfiles-sync.timer 2>/dev/null || true
+      rm -f "$HOME/.config/systemd/user/dotfiles-sync."{service,timer}
+      systemctl --user daemon-reload
+    fi
+    echo "disabled" ;;
+  *) echo "usage: dotfiles-sync [now|enable|disable]" >&2; exit 2 ;;
+esac

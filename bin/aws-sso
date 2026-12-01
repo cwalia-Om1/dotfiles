@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# One OM1 AWS SSO login per machine: `default` and the factory-operators profiles all
+# use `sso_session = om1`, so one `aws sso login --profile default` covers them.
+# The Herdr.app tab bar's AWS chip runs this on the Mac and, with `on: devenv`, on the devenv.
+#   aws-sso status          {"ok":true,"arn":...} | {"ok":false,"reason":"expired"|"offline"|...}; "pending":true while a login waits
+#   aws-sso login           Mac: opens the browser and waits for approval
+#   aws-sso login --device  no browser here: starts the device-code login in the background
+#                           and prints the approval URL (code filled in) for another machine to open
+set -uo pipefail
+PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin"
+PROFILE="${AWS_SSO_PROFILE:-default}"
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}/aws-sso"
+LOG="$STATE/login.log" PID="$STATE/login.pid"
+mkdir -p "$STATE"
+
+pending() { [ -f "$PID" ] && kill -0 "$(cat "$PID")" 2>/dev/null; }
+json() { python3 -c 'import json,sys; print(json.dumps({k: {"true": True, "false": False}.get(v, v) for k, v in (a.split("=", 1) for a in sys.argv[1:])}))' "$@"; }
+# macOS has no `timeout` unless coreutils is installed.
+with_timeout() { if command -v timeout >/dev/null; then timeout "$@"; elif command -v gtimeout >/dev/null; then gtimeout "$@"; else shift; "$@"; fi; }
+
+status() {
+  local out p=false
+  pending && p=true
+  if out="$(with_timeout 25 aws sts get-caller-identity --profile "$PROFILE" --query Arn --output text 2>&1)"; then
+    json ok=true arn="$out" pending=$p
+  else
+    local reason=error
+    case "$out" in
+      *xpired*|*nvalid*|*"refresh failed"*|*"sso login"*|*"Token for"*) reason=expired ;;
+      *"Could not connect"*|*"Connect timeout"*|*"Name or service"*|*"Network"*) reason=offline ;;
+    esac
+    json ok=false reason=$reason detail="$(printf '%s' "$out" | tail -1 | cut -c1-200)" pending=$p
+  fi
+}
+
+login_device() {
+  if ! pending; then
+    : >"$LOG"
+    nohup aws sso login --profile "$PROFILE" --no-browser --use-device-code >"$LOG" 2>&1 </dev/null &
+    echo $! >"$PID"
+  fi
+  # The last URL printed is the one that fills the code in.
+  for _ in $(seq 1 40); do
+    url="$(grep -o 'https://[^ ]*' "$LOG" | tail -1)"
+    if grep -q 'autofill' "$LOG" && [ -n "$url" ]; then echo "$url"; return 0; fi
+    pending || break
+    sleep 0.5
+  done
+  echo "no approval URL: $(tail -3 "$LOG" | tr '\n' ' ')" >&2
+  return 1
+}
+
+case "${1:-status}" in
+  status) status ;;
+  login)
+    if [ "${2:-}" = --device ]; then login_device
+    else aws sso login --profile "$PROFILE" 2>&1 | tail -1; fi ;;
+  *) echo "usage: aws-sso [status|login [--device]]" >&2; exit 2 ;;
+esac
