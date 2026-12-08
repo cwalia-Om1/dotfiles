@@ -7,6 +7,13 @@ onboarding = false
 # Agent panel ordering: "spaces" (grouped by space) or "priority" (blocked-first attention queue).
 agent_panel_sort = "spaces"
 
+# Global Claude usage (5-hour session + week) in the tab bar, moved to the bottom row.
+# bin/herdr-claude-usage reads the cache ~/.claude/statusline-command.sh writes.
+tab_bar_position = "bottom"
+tab_bar_right = [
+  { type = "command", command = "$HOME/.local/bin/herdr-claude-usage", interval_seconds = 30, timeout_seconds = 5 },
+]
+
 # ---------------------------------------------------------------------------
 # Agent presets via the om1incubator/herdr-presets plugin (installed by setup;
 # presets tracked in dotfiles/herdr/agents.json, `ha` in ~/.local/bin).
