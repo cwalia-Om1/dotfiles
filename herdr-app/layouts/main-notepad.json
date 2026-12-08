@@ -66,10 +66,7 @@
           "id": "devenv-meter",
           "type": "block",
           "content": {
-            "mod": "devenv",
-            "props": {
-              "compact": true
-            }
+            "mod": "devenv-meter"
           },
           "size": {
             "px": 112
