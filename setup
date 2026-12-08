@@ -139,6 +139,8 @@ ln -sfn "$REPO_DIR/bin/jt" "$HOME/.local/bin/jt"
 log "Linked ~/.local/bin/jt"
 ln -sfn "$REPO_DIR/bin/ghp" "$HOME/.local/bin/ghp"
 log "Linked ~/.local/bin/ghp"
+ln -sfn "$REPO_DIR/bin/devstat" "$HOME/.local/bin/devstat"
+log "Linked ~/.local/bin/devstat"
 
 # Persist ~/.config/herdr (session snapshot, plugins) on EBS so it survives a
 # rebuild. Link the whole dir: herdr saves via temp-file+rename, which would

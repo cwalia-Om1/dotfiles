@@ -61,6 +61,19 @@
           "size": {
             "px": 69
           }
+        },
+        {
+          "id": "devenv-meter",
+          "type": "block",
+          "content": {
+            "mod": "devenv",
+            "props": {
+              "compact": true
+            }
+          },
+          "size": {
+            "px": 88
+          }
         }
       ],
       "size": {
@@ -160,6 +173,13 @@
                       "type": "block",
                       "content": {
                         "mod": "github"
+                      }
+                    },
+                    {
+                      "id": "devenv",
+                      "type": "block",
+                      "content": {
+                        "mod": "devenv"
                       }
                     }
                   ],

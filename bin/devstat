@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+"""devstat: this machine's CPU, memory and disk use, for the Herdr.app devenv chip and panel.
+
+  devstat [--json]            CPU, load, memory and disks (fast: what the tab-bar chip polls)
+  devstat --json --detail     also processes grouped by name and Docker use per compose project
+
+CPU % is measured since the previous call (sampled for 0.5 s if that was over a minute ago),
+so polling it costs nothing. Process CPU comes from a 0.5 s `top` sample; Docker from
+`docker stats`, reused for 30 s. State lives in ~/.cache/devstat (DEVSTAT_HOME).
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HOME = Path(os.environ.get("DEVSTAT_HOME", Path.home() / ".cache" / "devstat"))
+DOCKER_MAX_AGE = 30
+# Mounts worth showing: real filesystems over 1 GiB (skips /boot, efivars, snaps, overlays).
+SKIP_FS = {"tmpfs", "devtmpfs", "overlay", "squashfs", "efivarfs", "proc", "sysfs", "cgroup2", "nsfs", "fuse.snapfuse"}
+UNITS = {"B": 1, "kB": 1e3, "KB": 1e3, "KiB": 1024, "MB": 1e6, "MiB": 1 << 20, "GB": 1e9, "GiB": 1 << 30, "TB": 1e12, "TiB": 1 << 40}
+
+
+def load(name):
+    try:
+        return json.loads((HOME / name).read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def save(name, data):
+    HOME.mkdir(parents=True, exist_ok=True)
+    tmp = HOME / f"{name}.tmp"
+    tmp.write_text(json.dumps(data))
+    tmp.replace(HOME / name)
+
+
+def cpu_times():
+    with open("/proc/stat") as f:
+        v = [int(x) for x in f.readline().split()[1:]]
+    idle = v[3] + v[4]  # idle + iowait
+    return {"t": time.time(), "total": sum(v[:8]), "idle": idle, "iowait": v[4]}
+
+
+def cpu():
+    now, last = cpu_times(), load("cpu.json")
+    if not last or now["t"] - last["t"] > 60 or now["total"] <= last["total"]:
+        time.sleep(0.5)
+        last, now = now, cpu_times()
+    save("cpu.json", now)
+    total = now["total"] - last["total"] or 1
+    return {
+        "percent": round(100 * (1 - (now["idle"] - last["idle"]) / total), 1),
+        "iowait": round(100 * (now["iowait"] - last["iowait"]) / total, 1),
+    }
+
+
+def memory():
+    m = {}
+    with open("/proc/meminfo") as f:
+        for line in f:
+            k, v = line.split(":", 1)
+            m[k] = int(v.split()[0]) * 1024
+    total, avail = m["MemTotal"], m.get("MemAvailable", m["MemFree"])
+    swap = m.get("SwapTotal", 0)
+    return {
+        "total": total, "used": total - avail, "available": avail,
+        "percent": round(100 * (total - avail) / total, 1),
+        "swapTotal": swap, "swapUsed": swap - m.get("SwapFree", 0),
+    }
+
+
+def disks():
+    out, seen = [], set()
+    with open("/proc/mounts") as f:
+        for line in f:
+            dev, mnt, fs = line.split()[:3]
+            if fs in SKIP_FS or dev in seen or not dev.startswith("/dev/"):
+                continue
+            try:
+                u = shutil.disk_usage(mnt)
+            except OSError:
+                continue
+            if u.total < 1 << 30:
+                continue
+            seen.add(dev)
+            out.append({"mount": mnt, "total": u.total, "used": u.used, "free": u.free,
+                        "percent": round(100 * u.used / u.total, 1)})
+    return out
+
+
+def processes():
+    """CPU over a 0.5 s top sample and resident memory, grouped by command name."""
+    try:
+        r = subprocess.run(["top", "-b", "-n", "2", "-d", "0.5", "-w", "512"],
+                           capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    # The second frame holds the sampled CPU; it starts at the second "top -" header.
+    frames = r.stdout.split("\ntop - ")
+    lines = frames[-1].splitlines()
+    try:
+        head = next(i for i, l in enumerate(lines) if l.split()[:1] == ["PID"])
+    except StopIteration:
+        return []
+    cols = lines[head].split()
+    ci, ri, ni = cols.index("%CPU"), cols.index("RES"), cols.index("COMMAND")
+    groups = {}
+    for l in lines[head + 1:]:
+        f = l.split(None, ni)
+        if len(f) <= ni:
+            continue
+        name = f[ni].strip()
+        g = groups.setdefault(name, {"name": name, "count": 0, "cpu": 0.0, "rss": 0})
+        g["count"] += 1
+        g["cpu"] += float(f[ci].replace(",", "."))
+        res = f[ri].replace(",", ".")  # KiB, or with an m/g/t suffix once it is large
+        scale = {"m": 1 << 20, "g": 1 << 30, "t": 1 << 40}.get(res[-1].lower())
+        g["rss"] += int(float(res[:-1]) * scale if scale else float(res) * 1024)
+    out = sorted(groups.values(), key=lambda g: g["rss"], reverse=True)[:12]
+    for g in out:
+        g["cpu"] = round(g["cpu"], 1)
+    return out
+
+
+def to_bytes(s):
+    num = s.rstrip("BKMGTikb")
+    return float(num) * UNITS.get(s[len(num):], 1)
+
+
+def docker():
+    cached = load("docker.json")
+    if cached and time.time() - cached["t"] < DOCKER_MAX_AGE:
+        return cached["projects"]
+    if not shutil.which("docker"):
+        return None
+    try:
+        ps = subprocess.run(["docker", "ps", "--format", '{{.Names}}\t{{.Label "com.docker.compose.project"}}'],
+                            capture_output=True, text=True, timeout=10)
+        st = subprocess.run(["docker", "stats", "--no-stream", "--format", "{{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}"],
+                            capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return cached["projects"] if cached else None
+    if ps.returncode or st.returncode:
+        return cached["projects"] if cached else None
+    project = dict(l.split("\t", 1) for l in ps.stdout.splitlines() if "\t" in l)
+    groups = {}
+    for l in st.stdout.splitlines():
+        name, pct, mem = l.split("\t")
+        p = project.get(name) or name
+        g = groups.setdefault(p, {"name": p, "containers": 0, "cpu": 0.0, "mem": 0})
+        g["containers"] += 1
+        g["cpu"] += float(pct.rstrip("%") or 0)
+        g["mem"] += int(to_bytes(mem.split("/")[0].strip()))
+    out = sorted(groups.values(), key=lambda g: g["mem"], reverse=True)
+    for g in out:
+        g["cpu"] = round(g["cpu"], 1)
+    save("docker.json", {"t": time.time(), "projects": out})
+    return out
+
+
+def gib(n):
+    return f"{n / (1 << 30):.1f} GiB"
+
+
+def main(argv):
+    if "-h" in argv or "--help" in argv:
+        print(__doc__.strip())
+        return
+    with open("/proc/uptime") as f:
+        uptime = int(float(f.read().split()[0]))
+    data = {
+        "updated": int(time.time()),
+        "host": os.uname().nodename,
+        "cores": os.cpu_count(),
+        "uptime": uptime,
+        "load": [round(x, 2) for x in os.getloadavg()],
+        "cpu": cpu(),
+        "memory": memory(),
+        "disks": disks(),
+    }
+    if "--detail" in argv:
+        data["processes"] = processes()
+        data["docker"] = docker()
+    if "--json" in argv:
+        print(json.dumps(data))
+        return
+    m = data["memory"]
+    print(f"{data['host']}  up {uptime // 86400}d {uptime % 86400 // 3600}h  load {' '.join(map(str, data['load']))} on {data['cores']} cores")
+    print(f"CPU     {data['cpu']['percent']:5.1f}%   (iowait {data['cpu']['iowait']}%)")
+    print(f"Memory  {m['percent']:5.1f}%   {gib(m['used'])} of {gib(m['total'])}, {gib(m['available'])} available")
+    for d in data["disks"]:
+        print(f"Disk    {d['percent']:5.1f}%   {d['mount']}: {gib(d['used'])} of {gib(d['total'])}")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
