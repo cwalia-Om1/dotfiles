@@ -122,7 +122,8 @@ export default class Devenv extends View {
     const rows = d ? [["CPU", d.cpu.percent], ["Mem", d.memory.percent], ["Disk", Math.max(0, ...d.disks.map((k) => k.percent))]] : [];
     const worst = rows.length ? Math.max(...rows.map(([, p]) => p)) : null;
     const title = this.error ? "devenv offline" : d ? "devenv" : "devenv …";
-    const box = v_flex().id("devenv-meter").size_full().px(this.narrow ? 6 : 14).py(8).gap(5).justify_center()
+    // Fixed heights: 10 + 18 + 3 × (5 + 16) + 10 = 101 px, inside the layout's 112 px block.
+    const box = v_flex().id("devenv-meter").size_full().px(this.narrow ? 6 : 14).py(10).gap(5).justify_center()
       .border_t(1).border_color(this.line(t)).bg(open ? t.selected : t.chrome).hover((s) => s.bg(t.hover))
       .on_size_change((size, cx) => {
         const w = size?.width ?? size?.[0];
@@ -135,14 +136,14 @@ export default class Devenv extends View {
     if (this.narrow) {
       return box.items_center()
         .child(div().size(7).rounded(4).bg(worst == null ? t.dim : this.level(worst, t)))
-        .children(rows.map(([, p]) => div().text_size(10).text_color(p >= 70 ? this.level(p, t) : t.muted).child(String(Math.round(p)))));
+        .children(rows.map(([, p]) => div().h(16).flex_none().text_size(10).text_color(p >= 70 ? this.level(p, t) : t.muted).child(String(Math.round(p)))));
     }
     return box
-      .child(h_flex().gap(6).items_center()
+      .child(h_flex().h(18).flex_none().gap(6).items_center()
         .child(div().flex_none().size(7).rounded(4).bg(worst == null ? t.dim : this.level(worst, t)))
         .child(div().flex_1().min_w(0).truncate().text_size(11).font_semibold().text_color(this.error ? this.level(100, t) : t.muted).child(title))
         .child(div().flex_none().text_size(10).text_color(t.dim).child(open ? "close ▸" : "details ▸")))
-      .children(rows.map(([name, p]) => h_flex().gap(8).items_center()
+      .children(rows.map(([name, p]) => h_flex().h(16).flex_none().gap(8).items_center()
         .child(div().flex_none().w(30).text_size(11).text_color(t.dim).child(name))
         .child(div().flex_1().min_w(0).child(this.meter(`c-${name}`, p, t, 5)))
         .child(div().flex_none().w(34).text_size(11).text_color(p >= 70 ? this.level(p, t) : t.muted).child(`${Math.round(p)}%`))));
