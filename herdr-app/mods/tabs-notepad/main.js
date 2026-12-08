@@ -251,7 +251,8 @@ export default class Tabs extends View {
       : 10;
     const panel = find(root, "panel"), body = find(root, "panel-body");
     // Notepad, Jira and GitHub share the Files/Changes slot, so one click swaps whichever is open.
-    const enabled = [...(shared("workspace.panels") ?? ["files", "changes"]), "notepad", "jira", "github"].filter(id => find(root, id));
+    // Devenv shares it too; its button is the meter in the sidebar's lower-left corner.
+    const enabled = [...(shared("workspace.panels") ?? ["files", "changes"]), "notepad", "jira", "github", "devenv"].filter(id => find(root, id));
     this.syncPanel(space, panel, body, enabled);
     const panelButton = (id, label, icon, alert = false) => {
       const on = panel && !panel.hidden && body?.active === id;
