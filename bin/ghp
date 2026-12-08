@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""ghp: my GitHub pull requests, through `gh`, for the Herdr.app GitHub panel.
+
+  ghp list [--json] [--cached] [--max-age SECONDS]
+      refresh from GitHub and print my open PRs, the PRs waiting on my review
+      (named, then team requests) and my PRs merged in the last 7 days.
+      --cached      print the last fetch, no network
+      --max-age N   reuse the last fetch if it is under N seconds old
+
+The panel and the tab bar's badge both call `ghp list --json --max-age ...`, so they
+share one fetch. The cache lives in ~/.cache/ghp/cache.json (GHP_HOME).
+"""
+
+import fcntl
+import json
+import os
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+HOME = Path(os.environ.get("GHP_HOME", Path.home() / ".cache" / "ghp"))
+MERGED_DAYS = 7
+# Each group is its own `gh api graphql` call, run in parallel: one query with all four
+# answered 502, as the team search alone takes several seconds. Only my own open PRs
+# ask for CI and mergeability, the expensive fields.
+BASE = "number title url isDraft createdAt updatedAt mergedAt repository { nameWithOwner } author { login }"
+FULL = BASE + " reviewDecision mergeable commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }"
+GROUPS = {  # name: (search, fields, how many)
+    "mine": ("is:pr is:open author:@me archived:false sort:updated-desc", FULL, 30),
+    "named": ("is:pr is:open user-review-requested:@me archived:false sort:updated-desc", BASE, 30),
+    "team": ("is:pr is:open review-requested:@me -user-review-requested:@me archived:false sort:updated-desc", BASE, 15),
+    "merged": ("is:pr is:merged author:@me merged:>={since} sort:updated-desc", BASE, 20),
+}
+QUERY = "query($q: String!, $n: Int!) { viewer { login } search(query: $q, type: ISSUE, first: $n) { issueCount nodes { ... on PullRequest { %s } } } }"
+
+# statusCheckRollup.state -> the panel's three CI states (None: no checks).
+CI = {"SUCCESS": "SUCCESS", "PENDING": "PENDING", "EXPECTED": "PENDING",
+      "FAILURE": "FAILURE", "ERROR": "FAILURE"}
+
+
+def die(msg):
+    print(f"ghp: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def load():
+    try:
+        return json.loads((HOME / "cache.json").read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def save(data):
+    HOME.mkdir(parents=True, exist_ok=True)
+    tmp = HOME / "cache.json.tmp"
+    tmp.write_text(json.dumps(data))
+    tmp.replace(HOME / "cache.json")
+
+
+def pr(node):
+    commits = (node.get("commits") or {}).get("nodes") or []
+    rollup = (commits[0]["commit"].get("statusCheckRollup") or {}) if commits else {}
+    return {
+        "repo": node["repository"]["nameWithOwner"],
+        "number": node["number"],
+        "title": node["title"],
+        "url": node["url"],
+        "author": (node.get("author") or {}).get("login"),
+        "draft": node["isDraft"],
+        "ci": CI.get(rollup.get("state")),
+        "review": node.get("reviewDecision"),  # None for groups fetched without it
+        # GitHub computes mergeability lazily: UNKNOWN is not a conflict.
+        "conflicts": node.get("mergeable") == "CONFLICTING",
+        "createdAt": node["createdAt"],
+        "updatedAt": node["updatedAt"],
+        "mergedAt": node.get("mergedAt"),
+    }
+
+
+def attention(p):
+    return p["ci"] == "FAILURE" or p["review"] == "CHANGES_REQUESTED" or p["conflicts"]
+
+
+def gql(search, fields, n):
+    args = ["gh", "api", "graphql", "-f", f"query={QUERY % fields}", "-f", f"q={search}", "-F", f"n={n}"]
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, timeout=60)
+    except FileNotFoundError:
+        raise RuntimeError("gh is not installed")
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("GitHub did not answer in 60 s")
+    if r.returncode != 0:
+        msg = (r.stderr or r.stdout).strip().splitlines()
+        raise RuntimeError(msg[-1] if msg else f"gh exited {r.returncode}")
+    return json.loads(r.stdout)["data"]
+
+
+def fetch():
+    since = (datetime.now(timezone.utc) - timedelta(days=MERGED_DAYS)).strftime("%Y-%m-%d")
+    with ThreadPoolExecutor(len(GROUPS)) as pool:
+        futures = {k: pool.submit(gql, q.format(since=since), f, n) for k, (q, f, n) in GROUPS.items()}
+        try:
+            d = {k: f.result() for k, f in futures.items()}
+        except RuntimeError as e:
+            die(str(e))
+    group = lambda k: [pr(n) for n in d[k]["search"]["nodes"] if n]
+    mine = group("mine")
+    data = {
+        "updated": int(time.time()),
+        "login": d["mine"]["viewer"]["login"],
+        "mine": mine,
+        "review": group("named"),
+        "teamReview": group("team"),
+        "teamReviewCount": d["team"]["search"]["issueCount"],
+        "merged": sorted(group("merged"), key=lambda p: p["mergedAt"] or "", reverse=True),
+        "attention": sum(attention(p) for p in mine),
+    }
+    save(data)
+    return data
+
+
+def fresh(data, max_age):
+    return data is not None and max_age is not None and time.time() - (data.get("updated") or 0) < max_age
+
+
+def age(iso):
+    secs = time.time() - datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()
+    for unit, n in (("d", 86400), ("h", 3600), ("m", 60)):
+        if secs >= n:
+            return f"{int(secs // n)}{unit}"
+    return "now"
+
+
+def text(data):
+    def line(p, when):
+        state = [s for s in (
+            "draft" if p["draft"] else "",
+            {"FAILURE": "CI failing", "PENDING": "CI running", "SUCCESS": "CI ok"}.get(p["ci"], ""),
+            {"APPROVED": "approved", "CHANGES_REQUESTED": "changes requested"}.get(p["review"], ""),
+            "conflicts" if p["conflicts"] else "",
+        ) if s]
+        tags = f"  [{', '.join(state)}]" if state else ""
+        return f"  {p['repo']}#{p['number']}  {p['title'][:70]}{tags}  {age(when)}"
+    out = [f"Mine ({len(data['mine'])})"] + [line(p, p["updatedAt"]) for p in data["mine"]]
+    out += [f"\nWaiting on my review ({len(data['review'])})"] + [line(p, p["createdAt"]) for p in data["review"]]
+    out += [f"\nTeam review requests: {data['teamReviewCount']}"]
+    out += [f"\nMerged in {MERGED_DAYS} days ({len(data['merged'])})"] + [line(p, p["mergedAt"]) for p in data["merged"]]
+    return "\n".join(out)
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return
+    cmd, args = argv[0], argv[1:]
+    if cmd != "list":
+        die(f"unknown command {cmd!r}; see `ghp --help`")
+    as_json = "--json" in args
+    max_age = None
+    if "--max-age" in args:
+        try:
+            max_age = int(args[args.index("--max-age") + 1])
+        except (IndexError, ValueError):
+            die("--max-age needs a number of seconds")
+
+    data, error = load(), None
+    if "--cached" not in args and not fresh(data, max_age):
+        HOME.mkdir(parents=True, exist_ok=True)
+        # The panel and the badge can ask at once: one fetches, the other reuses it.
+        with open(HOME / "lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            data = load()
+            if not fresh(data, max_age):
+                try:
+                    data = fetch()
+                except SystemExit:
+                    if not as_json:
+                        raise
+                    error = "refresh failed; showing the last fetch (run `ghp list` on the devenv)"
+    if data is None:
+        if as_json:
+            print(json.dumps({"updated": None, "error": "can't reach GitHub; run `ghp list` on the devenv" if error else "no fetch yet"}))
+            return
+        die("no fetch yet; run `ghp list`")
+    if as_json:
+        print(json.dumps({**data, "error": error}))
+    else:
+        print(text(data))
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
