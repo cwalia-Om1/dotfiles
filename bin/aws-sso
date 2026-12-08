@@ -36,8 +36,12 @@ status() {
 login_device() {
   if ! pending; then
     : >"$LOG"
-    nohup aws sso login --profile "$PROFILE" --no-browser --use-device-code >"$LOG" 2>&1 </dev/null &
-    echo $! >"$PID"
+    # Own session (setsid), so the login outlives the short remote command that
+    # starts it (the Herdr.app chip): nohup alone died with that session.
+    # The child records its own pid, as $! is not its pid after setsid -f.
+    setsid -f sh -c 'echo $$ >"$1"; exec aws sso login --profile "$2" --no-browser --use-device-code' \
+      _ "$PID" "$PROFILE" >"$LOG" 2>&1 </dev/null
+    sleep 0.2
   fi
   # The last URL printed is the one that fills the code in.
   for _ in $(seq 1 40); do
