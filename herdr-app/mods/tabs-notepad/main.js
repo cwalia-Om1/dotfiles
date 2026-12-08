@@ -13,6 +13,11 @@ const AWS_DEV = 'A=$(command -v aws-sso || echo "$HOME/dotfiles/bin/aws-sso"); e
 const AWS_MACHINES = [{ id: "mac", label: "Mac" }, { id: "devenv", label: "devenv", on: "devenv" }];
 const AWS_CHECK_MS = 300000, AWS_LOGIN_MS = 300000;
 
+// The GitHub button's red dot: a PR of mine fails CI, has changes requested or conflicts.
+// It asks `ghp` on the devenv with --max-age, so it shares the GitHub panel's fetch.
+const GHP = 'G=$(command -v ghp || echo "$HOME/dotfiles/bin/ghp"); exec "$G" "$@"';
+const GH_CHECK_MS = 120000;
+
 function find(node, id) {
   if (node?.id === id) return node;
   for (const child of node?.children ?? []) {
@@ -47,7 +52,10 @@ export default class Tabs extends View {
     this.swipe = { acc: 0, steps: 0, at: 0, last: 0 };
     this.syncing = false;
     this.aws = Object.fromEntries(AWS_MACHINES.map(m => [m.id, { state: "unknown" }]));
+    this.ghAttention = 0;
     if (!checking()) {
+      this.ghCheck(cx);
+      cx.timer.every(GH_CHECK_MS, (cx) => { if (window()?.visible !== false) this.ghCheck(cx); });
       AWS_MACHINES.forEach(m => this.awsCheck(cx, m));
       // Every 5 s: follow a login waiting for approval; every 5 min: re-check the rest.
       let last = Date.now();
@@ -114,6 +122,21 @@ export default class Tabs extends View {
         this.aws[m.id] = { state: "error", detail: String(e?.message ?? e) };
         cx.notify();
       }
+    });
+  }
+
+  ghCheck(cx) {
+    if (this.ghChecking) return;
+    this.ghChecking = true;
+    cx.spawn(async (cx) => {
+      try {
+        const r = await exec("bash", ["-lc", GHP, "ghp", "list", "--json", "--max-age", "100"], { on: "devenv", timeout: 90000 });
+        const n = r.code === 0 ? JSON.parse(r.stdout).attention ?? 0 : this.ghAttention;
+        if (n !== this.ghAttention) { this.ghAttention = n; cx.notify(); }
+      } catch {
+        // Offline devenv: keep the last answer; the panel shows the error.
+      }
+      this.ghChecking = false;
     });
   }
 
@@ -227,10 +250,10 @@ export default class Tabs extends View {
       ? Math.max(10, (root.traffic_lights[0] + 64) / settings().zoom - (sidebar?.hidden ? 0 : sidebar?.size?.px ?? 0))
       : 10;
     const panel = find(root, "panel"), body = find(root, "panel-body");
-    // Notepad and Jira share the Files/Changes slot, so one click swaps whichever is open.
-    const enabled = [...(shared("workspace.panels") ?? ["files", "changes"]), "notepad", "jira"].filter(id => find(root, id));
+    // Notepad, Jira and GitHub share the Files/Changes slot, so one click swaps whichever is open.
+    const enabled = [...(shared("workspace.panels") ?? ["files", "changes"]), "notepad", "jira", "github"].filter(id => find(root, id));
     this.syncPanel(space, panel, body, enabled);
-    const panelButton = (id, label, icon) => {
+    const panelButton = (id, label, icon, alert = false) => {
       const on = panel && !panel.hidden && body?.active === id;
       return h_flex().id(`panel-${id}`).h(26).px(8).gap(5).flex_none().items_center().rounded(6)
         .text_size(12).bg(on ? t.selected : t.chrome).text_color(on ? t.foreground : t.muted)
@@ -238,7 +261,8 @@ export default class Tabs extends View {
         .on_click(() => {
           if (on) run("layout.hide", { id: "panel" });
           else { run("layout.select", { stack: "panel-body", child: id }); run("layout.show", { id: "panel" }); }
-        }).child(svg(icon).size(14)).child(label);
+        }).child(svg(icon).size(14)).child(label)
+        .when(alert, el => el.child(div().size(6).rounded(3).bg(t.blocked ?? t.ansi1)));
     };
     return h_flex().size_full().min_w(0).px(10).pl(lightsPadding).gap(3).items_center().bg(t.chrome).border_b(1).border_color(t.border)
       .on_mouse_up("left", () => { this.pressed = null; })
@@ -251,6 +275,7 @@ export default class Tabs extends View {
       .when(enabled.includes("changes"), el => el.child(panelButton("changes", "Changes", "mods/changes/changes.svg")))
       .when(enabled.includes("notepad"), el => el.child(panelButton("notepad", "Notepad", "mods/notepad/notepad.svg")))
       .when(enabled.includes("jira"), el => el.child(panelButton("jira", "Jira", "mods/jira/icon.svg")))
+      .when(enabled.includes("github"), el => el.child(panelButton("github", "GitHub", "mods/github/icon.svg", this.ghAttention > 0)))
       // App-wide, not a panel: pulls the whole dotfiles repo and re-installs every mod and layout.
       .child(div().flex_none().w(1).h(16).mx(4).bg(t.border))
       .child(h_flex().id("dotfiles-sync").h(26).px(8).gap(5).flex_none().items_center().rounded(6)

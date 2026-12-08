@@ -12,8 +12,9 @@ cwalia's devenv dotfiles. Cloned to `~/dotfiles` and run via `./setup` during de
 
 Based on [pritam992/dotfiles](https://github.com/pritam992/dotfiles) and [jreslock/dotfiles](https://github.com/jreslock/dotfiles).
 
-## Herdr.app panels and `jt`
+## Herdr.app panels, `jt` and `ghp`
 
 - `bin/jt`: my Jira tickets and sub-tasks through `acli` (devenv). State in `~/tickets/`; `~/tickets/tickets.md` is the readable summary for agents. `setup` links it to `~/.local/bin/jt`.
+- `bin/ghp`: my GitHub PRs through `gh` (devenv): open PRs with CI, review and conflict state, PRs waiting on my review (named, then team), and PRs merged in the last 7 days. Cache in `~/.cache/ghp/`. `setup` links it to `~/.local/bin/ghp`.
 - `bin/dotfiles-sync`: pulls this repo when origin changes (and on the Mac re-runs `herdr-app/install`). `dotfiles-sync enable` runs it every 5 minutes in the background: launchd on the Mac, a systemd user timer on the devenv.
-- `herdr-app/`: Herdr.app (Mac) mods `notepad`, `jira`, `tabs-notepad` and layout `main-notepad`. Install or update with `git pull && herdr-app/install` (copies, because Herdr doesn't follow symlinks).
+- `herdr-app/`: Herdr.app (Mac) mods `notepad`, `jira`, `github`, `tabs-notepad` and layout `main-notepad`. Install or update with `git pull && herdr-app/install` (copies, because Herdr doesn't follow symlinks).
