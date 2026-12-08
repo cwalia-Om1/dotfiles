@@ -1,15 +1,13 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { theme, exec, checking, window, layout, run } from "herdr";
+import { theme, exec, checking, window, layout } from "herdr";
 
-// Devenv over `devstat` on the devenv, in two places:
-// - props.compact: the meter in the sidebar's lower-left corner. CPU, memory and the fullest
-//   disk from the quick `devstat --json`, every 15 s; a click opens or closes the panel.
-// - the panel: CPU, memory and disks as meters, Docker use per compose project and processes
-//   grouped by name, from `devstat --json --detail`, every 10 s while it is the open panel.
+// Devenv panel over `devstat --detail` on the devenv: CPU, memory and disks as meters,
+// Docker use per compose project, and processes grouped by name. It refreshes only while
+// it is the open panel. The sidebar's lower-left meter (mods/devenv-meter) opens it.
 const MACHINE = "devenv";
 const DEVSTAT = 'D=$(command -v devstat || echo "$HOME/dotfiles/bin/devstat"); exec "$D" "$@"';
-const REFRESH_MS = 10000, COMPACT_MS = 15000;
+const REFRESH_MS = 10000;
 const SEGMENTS = 20;
 
 const gib = (n) => `${(n / 2 ** 30).toFixed(1)} GiB`;
@@ -26,18 +24,13 @@ function find(node, id) {
 }
 
 export default class Devenv extends View {
-  init(props, cx) {
-    this.compact = !!props?.compact;
+  init(_props, cx) {
     this.data = null;
     this.error = null;
     this.loading = false;
     this.sort = "mem";
-    this.narrow = false;
     this.refresh(cx);
-    if (!checking()) {
-      if (this.compact) cx.timer.every(COMPACT_MS, (cx) => { if (window()?.visible !== false) this.refresh(cx); });
-      else cx.timer.every(REFRESH_MS, (cx) => { if (this.shown()) this.refresh(cx); });
-    }
+    if (!checking()) cx.timer.every(REFRESH_MS, (cx) => { if (this.shown()) this.refresh(cx); });
   }
 
   panelOpen() {
@@ -56,8 +49,7 @@ export default class Devenv extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const args = this.compact ? ["--json"] : ["--json", "--detail"];
-        const r = await exec("bash", ["-lc", DEVSTAT, "devstat", ...args], { on: MACHINE, timeout: 30000 });
+        const r = await exec("bash", ["-lc", DEVSTAT, "devstat", "--json", "--detail"], { on: MACHINE, timeout: 30000 });
         if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim() || `exit ${r.code}`);
         this.data = JSON.parse(r.stdout);
         this.error = null;
@@ -116,42 +108,8 @@ export default class Devenv extends View {
       .child(div().flex_none().w(64).child("of host")).child(div().flex_none().w(64).child("memory")).child(div().flex_none().w(44).child("CPU"));
   }
 
-  // The lower-left meter: three thin rows, or just the numbers when the sidebar is a narrow rail.
-  renderCompact(t) {
-    const d = this.data, open = this.panelOpen();
-    const rows = d ? [["CPU", d.cpu.percent], ["Mem", d.memory.percent], ["Disk", Math.max(0, ...d.disks.map((k) => k.percent))]] : [];
-    const worst = rows.length ? Math.max(...rows.map(([, p]) => p)) : null;
-    const title = this.error ? "devenv offline" : d ? "devenv" : "devenv …";
-    // Fixed heights: 10 + 18 + 3 × (5 + 16) + 10 = 101 px, inside the layout's 112 px block.
-    const box = v_flex().id("devenv-meter").size_full().px(this.narrow ? 6 : 14).py(10).gap(5).justify_center()
-      .border_t(1).border_color(this.line(t)).bg(open ? t.selected : t.chrome).hover((s) => s.bg(t.hover))
-      .on_size_change((size, cx) => {
-        const w = size?.width ?? size?.[0];
-        if (typeof w === "number" && (w < 120) !== this.narrow) { this.narrow = w < 120; cx.notify(); }
-      })
-      .on_click(() => {
-        if (this.panelOpen()) run("layout.hide", { id: "panel" });
-        else { run("layout.select", { stack: "panel-body", child: "devenv" }); run("layout.show", { id: "panel" }); }
-      });
-    if (this.narrow) {
-      return box.items_center()
-        .child(div().size(7).rounded(4).bg(worst == null ? t.dim : this.level(worst, t)))
-        .children(rows.map(([, p]) => div().h(16).flex_none().text_size(10).text_color(p >= 70 ? this.level(p, t) : t.muted).child(String(Math.round(p)))));
-    }
-    return box
-      .child(h_flex().h(18).flex_none().gap(6).items_center()
-        .child(div().flex_none().size(7).rounded(4).bg(worst == null ? t.dim : this.level(worst, t)))
-        .child(div().flex_1().min_w(0).truncate().text_size(11).font_semibold().text_color(this.error ? this.level(100, t) : t.muted).child(title))
-        .child(div().flex_none().text_size(10).text_color(t.dim).child(open ? "close ▸" : "details ▸")))
-      .children(rows.map(([name, p]) => h_flex().h(16).flex_none().gap(8).items_center()
-        .child(div().flex_none().w(30).text_size(11).text_color(t.dim).child(name))
-        .child(div().flex_1().min_w(0).child(this.meter(`c-${name}`, p, t, 5)))
-        .child(div().flex_none().w(34).text_size(11).text_color(p >= 70 ? this.level(p, t) : t.muted).child(`${Math.round(p)}%`))));
-  }
-
   render() {
     const t = theme();
-    if (this.compact) return this.renderCompact(t);
     const d = this.data;
     const when = d?.updated ? new Date(d.updated * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "";
     const status = this.error ?? (d ? `${d.host} · up ${uptime(d.uptime)} · ${when}` : "loading…");
