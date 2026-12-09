@@ -12,6 +12,10 @@ const AWS_MAC = 'R=$(cat "${HERDR_APP_HOME:-$HOME/.config/herdr-app}/.dotfiles-r
 const AWS_DEV = 'A=$(command -v aws-sso || echo "$HOME/dotfiles/bin/aws-sso"); exec "$A" "$@"';
 const AWS_MACHINES = [{ id: "mac", label: "Mac" }, { id: "devenv", label: "devenv", on: "devenv" }];
 const AWS_CHECK_MS = 300000, AWS_LOGIN_MS = 300000;
+// A status call gets 40 s (its exec timeout). One that has not answered after this long is
+// treated as lost, so the next tick may start another: a remote exec that never settled
+// used to leave `checking` set for good and the chip spinning.
+const AWS_STALE_MS = 60000;
 
 // The GitHub button's red dot: a PR of mine fails CI, has changes requested or conflicts.
 // It asks `ghp` on the devenv with --max-age, so it shares the GitHub panel's fetch.
@@ -73,8 +77,16 @@ export default class Tabs extends View {
 
   awsCheck(cx, m) {
     const a = this.aws[m.id];
-    if (a.checking) return;
-    a.checking = true;
+    const now = Date.now();
+    // A login whose checks never answer still ends, past its own deadline plus one lost call.
+    if (a.state === "login" && now - a.since >= AWS_LOGIN_MS + AWS_STALE_MS) {
+      notify({ title: "AWS", body: `${m.label}: no answer to the login check`, level: "error" });
+      this.aws[m.id] = { state: "offline", detail: "no answer to the login check" };
+      cx.notify();
+      return;
+    }
+    if (a.checking && now - a.checking < AWS_STALE_MS) return;
+    const started = a.checking = now;
     cx.spawn(async (cx) => {
       let s;
       try {
@@ -83,7 +95,9 @@ export default class Tabs extends View {
       } catch (e) {
         s = { ok: false, reason: "offline", detail: String(e?.message ?? e) };
       }
-      a.checking = false;
+      // Drop a late answer: a newer check took over, or a login replaced this state.
+      if (a.checking !== started || this.aws[m.id] !== a) return;
+      a.checking = 0;
       if (a.state === "login") {
         if (s.ok) {
           notify({ title: "AWS", body: `${m.label}: logged in`, level: "info" });
