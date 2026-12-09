@@ -36,11 +36,19 @@ status() {
 login_device() {
   if ! pending; then
     : >"$LOG"
-    # Own session (setsid), so the login outlives the short remote command that
-    # starts it (the Herdr.app chip): nohup alone died with that session.
-    # The child records its own pid, as $! is not its pid after setsid -f.
-    setsid -f sh -c 'echo $$ >"$1"; exec aws sso login --profile "$2" --no-browser --use-device-code' \
-      _ "$PID" "$PROFILE" >"$LOG" 2>&1 </dev/null
+    # The login must outlive the short remote command that starts it (the Herdr.app chip).
+    # setsid alone was not enough: the login died silently before it was approved, most
+    # likely killed with the remote session's cgroup. A systemd user unit runs outside that
+    # session; setsid stays as the fallback where no user manager is reachable.
+    # The wrapper records its own pid and the login's exit, so the log tells a failed login
+    # (an [exit N] line) from a killed one (no line at all).
+    local run='echo $$ >"$1"; echo "[start $(date -u +%FT%TZ)]"; aws sso login --profile "$2" --no-browser --use-device-code; echo "[exit $? $(date -u +%FT%TZ)]"'
+    : "${XDG_RUNTIME_DIR:=/run/user/$(id -u)}"; export XDG_RUNTIME_DIR
+    if ! systemd-run --user --quiet --collect --expand-environment=no --unit "aws-sso-login-$(date +%s)" --setenv=PATH="$PATH" \
+         -p StandardOutput="append:$LOG" -p StandardError="append:$LOG" \
+         sh -c "$run" _ "$PID" "$PROFILE" 2>/dev/null; then
+      setsid -f sh -c "$run" _ "$PID" "$PROFILE" >"$LOG" 2>&1 </dev/null
+    fi
     sleep 0.2
   fi
   # The last URL printed is the one that fills the code in.
